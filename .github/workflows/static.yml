@@ -2,11 +2,8 @@
 name: Deploy static content to Pages
 
 on:
-  # Runs on pushes targeting the default branch
-  push:
-    branches: ["main"]
-
-  # Allows you to run this workflow manually from the Actions tab
+  # Automatic deployment is paused until an approved public static folder (e.g., docs/)
+  # is added. Once created, re-enable push scoped to paths: ["docs/**"] only.
   workflow_dispatch:
 
 # Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
@@ -31,13 +28,26 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Verify public Pages directory
+        shell: bash
+        run: |
+          if [ ! -d "docs" ] || [ ! -f "docs/index.html" ]; then
+            echo "::error::Approved public directory 'docs/' with 'docs/index.html' does not exist. Refusing to deploy repository root."
+            exit 1
+          fi
+          forbidden=$(find docs -type f \( -name "*.py" -o -name "*.pyc" -o -name "*.db" -o -name "*.sqlite*" -o -name ".env*" -o -name "*.bat" -o -name "*.tflite" -o -name "Procfile" -o -name "requirements.txt" \))
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden backend/sensitive files detected inside docs/:"
+            echo "$forbidden"
+            exit 1
+          fi
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          # Upload entire repository
-          path: '.'
+          # Deploy only the dedicated public static directory (never '.')
+          path: 'docs'
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
