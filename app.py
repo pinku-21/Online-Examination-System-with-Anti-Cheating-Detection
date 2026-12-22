@@ -5064,10 +5064,27 @@ def student_join():
 @app.route("/student/start", methods=["POST"])
 @login_required
 def student_start():
-    if (session.get("user_role") or "").strip().lower() == "admin":
+    live_user = _get_live_user_account_state(session.get("user_id"))
+    if not isinstance(live_user, dict) or not _is_account_active(live_user):
+        session.clear()
+        flash("Your account is no longer active. Please sign in again.", "danger")
+        return redirect(url_for("login"))
+
+    live_role = (live_user.get("role") or "").strip().lower()
+    session_role = (session.get("user_role") or "").strip().lower()
+    if live_role == "admin":
+        if session_role != "admin":
+            session.clear()
+            flash("Your account role has changed. Please sign in again.", "warning")
+            return redirect(url_for("login", role="admin"))
         return redirect(url_for("tutor_dashboard"))
-    if (session.get("user_role") or "").strip().lower() != "student":
+    if live_role != "student":
+        session.clear()
         flash("Only student accounts can start an examination.", "danger")
+        return redirect(url_for("login"))
+    if session_role != "student":
+        session.clear()
+        flash("Your account role has changed. Please sign in again.", "warning")
         return redirect(url_for("login"))
 
     exam_code = request.form.get("exam_code", "").strip().upper()
@@ -7025,7 +7042,7 @@ def api_student_request_device_switch():
         return jsonify({"success": False, "error": "Missing required authentication and exam details."}), 400
 
     user = authenticate_user(identifier, password)
-    if not user or user.get("role") != "student":
+    if not user:
         record_failed_login(client_ip)
         record_security_event(
             event_type="auth.failed_login",
@@ -7035,6 +7052,35 @@ def api_student_request_device_switch():
             user_agent=request.user_agent.string if request.user_agent else None,
             endpoint="/api/student/request-device-switch",
             details={"reason": "Invalid credentials on device-switch request"}
+        )
+        return jsonify({"success": False, "error": "Invalid student credentials."}), 401
+
+    live_user = _get_live_user_account_state(user["id"])
+    if not isinstance(live_user, dict) or not _is_account_active(user) or not _is_account_active(live_user):
+        record_security_event(
+            event_type="session.revocation_violation",
+            severity="HIGH",
+            event_category="session",
+            actor_id=user["id"],
+            actor_role=(live_user.get("role") if isinstance(live_user, dict) else user.get("role")) or "unknown",
+            source_ip=client_ip,
+            user_agent=request.user_agent.string if request.user_agent else None,
+            endpoint="/api/student/request-device-switch",
+            details={"reason": "Disabled or deleted account attempted device-switch request"}
+        )
+        return jsonify({"success": False, "error": "Your account is no longer active. Please contact an administrator."}), 401
+
+    live_role = (live_user.get("role") or "").strip().lower()
+    if live_role != "student":
+        record_failed_login(client_ip)
+        record_security_event(
+            event_type="auth.failed_login",
+            severity="MEDIUM",
+            event_category="auth",
+            source_ip=client_ip,
+            user_agent=request.user_agent.string if request.user_agent else None,
+            endpoint="/api/student/request-device-switch",
+            details={"reason": "Invalid role on device-switch request"}
         )
         return jsonify({"success": False, "error": "Invalid student credentials."}), 401
 
@@ -7084,7 +7130,7 @@ def api_student_request_device_switch():
         })
 
     user_agent = request.headers.get("User-Agent", "")[:250]
-    old_session_token = user.get("active_session_token") or ""
+    old_session_token = (live_user.get("active_session_token") or "")
 
     cursor.execute("""
         INSERT INTO device_switch_requests (student_id, exam_id, submission_id, request_type, reason, old_session_token, status, client_ip, user_agent)

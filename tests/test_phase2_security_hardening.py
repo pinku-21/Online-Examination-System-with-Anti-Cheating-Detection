@@ -603,3 +603,198 @@ def test_admin_access_preserved_with_disabled_or_orphan_student_status_token(pha
     assert client.get("/api/student/device-switch-status/911", headers={"X-Status-Token": expired_tok}).status_code == 403
     assert client.get("/api/student/device-switch-status/911", headers={"X-Status-Token": disabled_tok}).status_code == 403
     assert client.get("/api/student/device-switch-status/912", headers={"X-Status-Token": orphan_tok}).status_code == 403
+
+
+def test_student_start_validates_live_db_role(phase2_env):
+    """/student/start must validate the user's current DB role rather than trusting a stale session role."""
+    client, _, _ = phase2_env
+
+    # 1. Active admin (DB='admin', session='admin') still redirects to /tutor
+    headers_adm = _set_sess(client, 301, "admin")
+    res_adm = client.post(
+        "/student/start",
+        data={"exam_code": "P2OPEN", "student_name": "Admin", "roll_number": "ADM"},
+        headers=headers_adm,
+        follow_redirects=False,
+    )
+    assert res_adm.status_code == 302
+    assert "/tutor" in res_adm.headers.get("Location", "")
+
+    # Count submissions before role-mismatch tests
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) AS cnt FROM submissions")
+    before_count = cur.fetchone()["cnt"]
+
+    # 2. Student promoted to admin in DB with stale student session -> cleared & redirected to admin login (no exam started)
+    cur.execute("UPDATE users SET role = 'admin' WHERE id = 303")
+    conn.commit()
+    conn.close()
+
+    headers_promoted = _set_sess(client, 303, "student", "DUP-ROLL", "tok-p2-b")
+    res_promoted = client.post(
+        "/student/start",
+        data={"exam_code": "P2OPEN", "student_name": "Student B", "roll_number": "DUP-ROLL"},
+        headers=headers_promoted,
+        follow_redirects=False,
+    )
+    assert res_promoted.status_code == 302
+    assert "/login" in res_promoted.headers.get("Location", "")
+    assert "role=admin" in res_promoted.headers.get("Location", "")
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 3. Admin demoted to student in DB with stale admin session -> cleared & redirected to login (NOT /tutor)
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET role = 'student' WHERE id = 301")
+    conn.commit()
+    conn.close()
+
+    headers_demoted = _set_sess(client, 301, "admin")
+    res_demoted = client.post(
+        "/student/start",
+        data={"exam_code": "P2OPEN", "student_name": "Demoted", "roll_number": "DEM"},
+        headers=headers_demoted,
+        follow_redirects=False,
+    )
+    assert res_demoted.status_code == 302
+    assert "/login" in res_demoted.headers.get("Location", "")
+    assert "/tutor" not in res_demoted.headers.get("Location", "")
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 4. Non-student/non-admin DB role ('observer') with stale student session -> cleared & redirected to login
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET role = 'observer' WHERE id = 304")
+    conn.commit()
+    conn.close()
+
+    headers_other = _set_sess(client, 304, "student", "DUP-ROLL", "tok-p2-c")
+    res_other = client.post(
+        "/student/start",
+        data={"exam_code": "P2OPEN", "student_name": "Student C", "roll_number": "DUP-ROLL"},
+        headers=headers_other,
+        follow_redirects=False,
+    )
+    assert res_other.status_code == 302
+    assert "/login" in res_other.headers.get("Location", "")
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) AS cnt FROM submissions")
+    assert cur.fetchone()["cnt"] == before_count
+    conn.close()
+
+    # 5. Active student (DB='student', session='student') still resumes/starts normally
+    headers_stu = _set_sess(client, 302, "student", "UNIQ-A", "tok-p2-a")
+    res_stu = client.post(
+        "/student/start",
+        data={"exam_code": "P2OPEN", "student_name": "Student A", "roll_number": "UNIQ-A"},
+        headers=headers_stu,
+        follow_redirects=False,
+    )
+    assert res_stu.status_code == 302
+    assert "/student/exam/801" in res_stu.headers.get("Location", "")
+
+
+def test_request_device_switch_rejects_disabled_or_deleted_student(phase2_env, monkeypatch):
+    """/api/student/request-device-switch must fail safely for disabled, deleted, or non-student accounts."""
+    client, _, _ = phase2_env
+
+    # Disable Student A (302) and seed an existing pending request so we also verify no status_token is re-issued
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE users ADD COLUMN is_active INTEGER DEFAULT 1")
+    cur.execute("UPDATE users SET is_active = 0 WHERE id = 302")
+    cur.execute(
+        "INSERT INTO device_switch_requests (id, student_id, exam_id, submission_id, status) "
+        "VALUES (921, 302, 701, 801, 'pending')"
+    )
+    conn.commit()
+    conn.close()
+    app_module.app._users_is_active_cache.clear()
+
+    client.get("/login")
+    with client.session_transaction() as sess:
+        csrf = sess["csrf_token"]
+    headers = {"X-CSRF-Token": csrf, "Origin": "http://localhost"}
+
+    # 1. Disabled student with valid password -> 401, no status_token, no new row
+    res_disabled = client.post(
+        "/api/student/request-device-switch",
+        json={"identifier": "p2_stu_a", "password": "StrongPass123!", "exam_id": 701, "submission_id": 801},
+        headers=headers,
+    )
+    assert res_disabled.status_code == 401
+    disabled_body = res_disabled.get_json()
+    assert disabled_body["success"] is False
+    assert "status_token" not in disabled_body
+
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) AS cnt FROM device_switch_requests WHERE student_id = 302")
+    assert cur.fetchone()["cnt"] == 1
+    cur.execute("SELECT COUNT(*) AS cnt FROM security_events WHERE event_type = 'session.revocation_violation'")
+    assert cur.fetchone()["cnt"] >= 1
+    conn.close()
+
+    # 2. Deleted student (simulates deletion right after authenticate_user succeeds) -> 401, no status_token
+    real_auth = app_module.authenticate_user
+    monkeypatch.setattr(
+        app_module,
+        "authenticate_user",
+        lambda ident, pw: {
+            "id": 77777,
+            "role": "student",
+            "roll_number": "GHOST",
+            "active_session_token": "tok-ghost",
+            "is_active": 1,
+        },
+    )
+    with app_module._rate_limit_lock:
+        app_module._api_last_request.clear()
+    res_deleted = client.post(
+        "/api/student/request-device-switch",
+        json={"identifier": "ghost_student", "password": "StrongPass123!", "exam_id": 701, "submission_id": 801},
+        headers=headers,
+    )
+    assert res_deleted.status_code == 401
+    deleted_body = res_deleted.get_json()
+    assert deleted_body["success"] is False
+    assert "status_token" not in deleted_body
+
+    # 3. Non-student account (admin) -> 401, no status_token
+    monkeypatch.setattr(app_module, "authenticate_user", real_auth)
+    with app_module._rate_limit_lock:
+        app_module._api_last_request.clear()
+    res_admin = client.post(
+        "/api/student/request-device-switch",
+        json={"identifier": "p2_admin", "password": "StrongPass123!", "exam_id": 701, "submission_id": 801},
+        headers=headers,
+    )
+    assert res_admin.status_code == 401
+    assert "status_token" not in res_admin.get_json()
+
+    # 4. Re-enabled active student still creates/retrieves a device-switch request cleanly -> 200 + status_token
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET is_active = 1 WHERE id = 302")
+    conn.commit()
+    conn.close()
+    app_module.app._users_is_active_cache.clear()
+    with app_module._rate_limit_lock:
+        app_module._api_last_request.clear()
+    res_ok = client.post(
+        "/api/student/request-device-switch",
+        json={"identifier": "p2_stu_a", "password": "StrongPass123!", "exam_id": 701, "submission_id": 801},
+        headers=headers,
+    )
+    assert res_ok.status_code == 200
+    ok_body = res_ok.get_json()
+    assert ok_body["success"] is True
+    assert ok_body["request_id"] == 921
+    assert ok_body["status_token"]
