@@ -347,7 +347,10 @@ def user_can_access_submission(submission, user_session=None, live_user=None):
     try:
         conn = get_connection()
         cursor = conn.cursor()
-        if _users_has_is_active_column(conn):
+        has_is_active = _users_has_is_active_column(conn)
+        if has_is_active is None:
+            return False
+        if has_is_active:
             cursor.execute(
                 "SELECT id, role, is_active FROM users WHERE LOWER(TRIM(roll_number)) = LOWER(?) LIMIT 2",
                 (sub_roll,),
@@ -384,7 +387,8 @@ def user_can_access_submission(submission, user_session=None, live_user=None):
 
 def _record_unauthorized_submission_access(submission_id, reason="Unauthorized submission access blocked"):
     """Records an authorization event without logging PII, credentials, or biometric data."""
-    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "127.0.0.1").split(",")[0].strip()
+    # Rely on Werkzeug ProxyFix (x_for=1) instead of raw client-controlled leftmost X-Forwarded-For
+    client_ip = (request.remote_addr or "127.0.0.1").strip()
     record_security_event(
         event_type="authorization.idor_attempt",
         severity="HIGH",
@@ -620,38 +624,56 @@ def decode_canary_watermark(text):
 # --- AUTHENTICATION & ACCESS CONTROL HELPERS ---
 
 def _users_has_is_active_column(conn):
-    """Checks once per active DB target whether users.is_active exists (no DDL / no prod migration)."""
+    """
+    Checks once per active DB target whether users.is_active exists (no DDL / no prod migration).
+    Returns:
+        True  - column exists (cached)
+        False - column genuinely does not exist (cached)
+        None  - schema inspection failed (not cached; callers must fail closed)
+    """
     try:
         import database as _db_mod
-        cache_key = (bool(_db_mod.DATABASE_URL), os.path.abspath(_db_mod.DB_PATH))
+        db_url = _db_mod.DATABASE_URL or ""
+        if db_url:
+            db_target = hashlib.sha256(db_url.encode("utf-8")).hexdigest()[:16]
+            cache_key = ("pg", db_target)
+        else:
+            cache_key = ("sqlite", os.path.abspath(_db_mod.DB_PATH))
     except Exception:
-        cache_key = ("default", "")
+        return None
 
     if not hasattr(app, "_users_is_active_cache"):
         app._users_is_active_cache = {}
     if cache_key in app._users_is_active_cache:
         return app._users_is_active_cache[cache_key]
 
-    has_col = False
     try:
         cur = conn.cursor()
         import database as _db_mod
         if _db_mod.DATABASE_URL:
             cur.execute("""
                 SELECT 1 FROM information_schema.columns
-                WHERE table_name = 'users' AND column_name = 'is_active'
+                WHERE table_schema = current_schema()
+                  AND table_name = 'users'
+                  AND column_name = 'is_active'
                 LIMIT 1
             """)
             has_col = cur.fetchone() is not None
         else:
-            cols = {r["name"] for r in cur.execute("PRAGMA table_info(users)").fetchall()}
+            rows = cur.execute("PRAGMA table_info(users)").fetchall()
+            if not rows:
+                return None
+            cols = {
+                (r["name"] if isinstance(r, dict) or hasattr(r, "keys") else r[1])
+                for r in rows
+            }
             has_col = "is_active" in cols
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
-        has_col = False
+        return None
 
     app._users_is_active_cache[cache_key] = has_col
     return has_col
@@ -663,6 +685,7 @@ def _get_live_user_account_state(user_id):
     from the database and caches it on Flask `g` for the duration of the current request
     so protected decorators do not perform duplicate DB lookups per request.
     Never fetches password hashes or MFA secrets.
+    Returns None (fail closed) if account does not exist or schema inspection fails.
     """
     from flask import g
     cache_map = getattr(g, "_examguard_live_users", None)
@@ -675,7 +698,10 @@ def _get_live_user_account_state(user_id):
     conn = get_connection()
     try:
         cursor = conn.cursor()
-        if _users_has_is_active_column(conn):
+        has_is_active = _users_has_is_active_column(conn)
+        if has_is_active is None:
+            return None
+        if has_is_active:
             cursor.execute("SELECT id, role, active_session_token, is_active FROM users WHERE id = ?", (user_id,))
         else:
             cursor.execute("SELECT id, role, active_session_token FROM users WHERE id = ?", (user_id,))
@@ -689,8 +715,8 @@ def _get_live_user_account_state(user_id):
 
 
 def _is_account_active(user_state):
-    """Returns False if the user record is missing or explicitly deactivated."""
-    if not user_state:
+    """Returns False if the user record is missing, invalid, or explicitly deactivated."""
+    if not isinstance(user_state, dict) or not user_state:
         return False
     if "is_active" in user_state and user_state["is_active"] is not None:
         try:
@@ -765,8 +791,31 @@ def login_required(f):
             return redirect(url_for("login"))
 
         live_role = (live_user.get("role") or "").strip().lower()
+        session_role = (session.get("user_role") or "").strip().lower()
+        if not live_role or not session_role or session_role != live_role:
+            session.clear()
+            record_security_event(
+                event_type="session.revocation_violation",
+                severity="HIGH",
+                event_category="session",
+                actor_id=user_id,
+                actor_role=live_role or "unknown",
+                source_ip=(request.remote_addr or "127.0.0.1").strip(),
+                user_agent=request.user_agent.string if request.user_agent else None,
+                endpoint=request.path,
+                details={
+                    "session_role": session_role or "missing",
+                    "live_role": live_role or "missing",
+                    "reason": "Stale session role mismatch against live database role"
+                }
+            )
+            if request.path.startswith("/api/") or request.is_json:
+                return jsonify({"success": False, "error": "Your account role has changed. Please sign in again."}), 401
+            flash("Your account role has changed. Please sign in again.", "warning")
+            return redirect(url_for("login"))
+
         # Single-device session verification for students
-        if live_role == "student" or session.get("user_role") == "student":
+        if live_role == "student":
             my_token = session.get("session_token")
             if my_token:
                 active_token = (live_user.get("active_session_token") or "")

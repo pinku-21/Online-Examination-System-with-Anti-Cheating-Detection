@@ -633,7 +633,7 @@ def test_student_start_validates_live_db_role(phase2_env):
     cur.execute("SELECT COUNT(*) AS cnt FROM submissions")
     before_count = cur.fetchone()["cnt"]
 
-    # 2. Student promoted to admin in DB with stale student session -> cleared & redirected to admin login (no exam started)
+    # 2. Student promoted to admin in DB with stale student session -> cleared & redirected to login by login_required (no exam started)
     cur.execute("UPDATE users SET role = 'admin' WHERE id = 303")
     conn.commit()
     conn.close()
@@ -647,7 +647,7 @@ def test_student_start_validates_live_db_role(phase2_env):
     )
     assert res_promoted.status_code == 302
     assert "/login" in res_promoted.headers.get("Location", "")
-    assert "role=admin" in res_promoted.headers.get("Location", "")
+    assert "/tutor" not in res_promoted.headers.get("Location", "")
     with client.session_transaction() as sess:
         assert not sess.get("user_id")
 
@@ -907,3 +907,174 @@ def test_device_switch_rate_limit_ignores_spoofed_xff_leftmost_ip(phase2_env):
         headers={"X-CSRF-Token": csrf, "Origin": "http://localhost", "X-Forwarded-For": "10.0.0.99, 203.0.113.20"},
     )
     assert r_locked.status_code == 429
+
+
+def test_login_required_invalidates_stale_session_role(phase2_env):
+    """login_required must clear session and reject with 401 when session role differs from live DB role."""
+    client, _, _ = phase2_env
+
+    # 1. Normal student and admin sessions work
+    _set_sess(client, 302, "student", "UNIQ-A", "tok-p2-a")
+    assert client.get("/api/student/active-exams").status_code == 200
+    _set_sess(client, 301, "admin")
+    assert client.get("/api/admin/security/overview").status_code == 200
+
+    # 2. Admin demoted to student with stale admin session -> 401 and session cleared on @login_required route
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET role = 'student' WHERE id = 301")
+    conn.commit()
+    conn.close()
+
+    _set_sess(client, 301, "admin")
+    res_demoted = client.get("/api/student/active-exams")
+    assert res_demoted.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 3. Student role changed to another role ('observer') with stale student session -> 401 and session cleared
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET role = 'observer' WHERE id = 303")
+    conn.commit()
+    conn.close()
+
+    _set_sess(client, 303, "student", "DUP-ROLL", "tok-p2-b")
+    res_changed = client.get("/api/student/active-exams")
+    assert res_changed.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 4. Deleted account with existing session -> 401 and session cleared
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM users WHERE id = 304")
+    conn.commit()
+    conn.close()
+
+    _set_sess(client, 304, "student", "DUP-ROLL", "tok-p2-c")
+    res_deleted = client.get("/api/student/active-exams")
+    assert res_deleted.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+
+def test_is_active_schema_inspection_fails_closed(phase2_env, monkeypatch):
+    """Schema inspection must distinguish absent column (False) from inspection failure (None -> fail closed)."""
+    client, _, _ = phase2_env
+
+    # 1. SQLite: column genuinely does not exist -> False (cached) and account still active
+    if hasattr(app_module.app, "_users_is_active_cache"):
+        app_module.app._users_is_active_cache.clear()
+    conn = database.get_connection()
+    assert app_module._users_has_is_active_column(conn) is False
+    conn.close()
+    assert app_module._is_account_active({"id": 302, "role": "student"}) is True
+
+    # 2. SQLite: schema inspection exception -> None (NOT cached), _get_live_user_account_state fails closed
+    app_module.app._users_is_active_cache.clear()
+
+    class BrokenSqliteCursor:
+        def execute(self, sql, params=None):
+            raise RuntimeError("sqlite pragma failure")
+
+    class BrokenSqliteConn:
+        def __init__(self):
+            self.rolled_back = False
+
+        def cursor(self):
+            return BrokenSqliteCursor()
+
+        def rollback(self):
+            self.rolled_back = True
+
+        def close(self):
+            pass
+
+    broken_sq = BrokenSqliteConn()
+    assert app_module._users_has_is_active_column(broken_sq) is None
+    assert broken_sq.rolled_back is True
+    assert len(app_module.app._users_is_active_cache) == 0
+
+    # Empty PRAGMA table_info result also treated as failure (None)
+    class EmptyPragmaCursor:
+        def execute(self, sql, params=None):
+            return self
+
+        def fetchall(self):
+            return []
+
+    class EmptyPragmaConn:
+        def cursor(self):
+            return EmptyPragmaCursor()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    assert app_module._users_has_is_active_column(EmptyPragmaConn()) is None
+    assert len(app_module.app._users_is_active_cache) == 0
+
+    # End-to-end: login_required rejects with 401 when schema inspection fails
+    monkeypatch.setattr(app_module, "get_connection", lambda: BrokenSqliteConn())
+    _set_sess(client, 302, "student", "UNIQ-A", "tok-p2-a")
+    res_fail_closed = client.get("/api/student/active-exams")
+    assert res_fail_closed.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 3. PostgreSQL: query filters by table_schema = current_schema(), and failures return None + rollback (not cached)
+    monkeypatch.setattr(database, "DATABASE_URL", "postgresql://example.invalid/testdb")
+    app_module.app._users_is_active_cache.clear()
+    captured_sql = []
+
+    class FakePgSchemaCursor:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def execute(self, sql, params=None):
+            captured_sql.append(sql)
+            if self.mode == "error":
+                raise RuntimeError("pg information_schema failure")
+
+        def fetchone(self):
+            return (1,) if self.mode == "exists" else None
+
+    class FakePgSchemaConn:
+        def __init__(self, mode):
+            self.mode = mode
+            self.rolled_back = False
+
+        def cursor(self):
+            return FakePgSchemaCursor(self.mode)
+
+        def rollback(self):
+            self.rolled_back = True
+
+    pg_err = FakePgSchemaConn("error")
+    assert app_module._users_has_is_active_column(pg_err) is None
+    assert pg_err.rolled_back is True
+    assert len(app_module.app._users_is_active_cache) == 0
+    assert "table_schema = current_schema()" in captured_sql[-1].lower()
+    assert "table_name = 'users'" in captured_sql[-1].lower()
+    assert "column_name = 'is_active'" in captured_sql[-1].lower()
+
+    # After recovery: column exists -> True (cached)
+    assert app_module._users_has_is_active_column(FakePgSchemaConn("exists")) is True
+    assert len(app_module.app._users_is_active_cache) == 1
+
+    # Distinct DSN -> column genuinely absent -> False (cached)
+    monkeypatch.setattr(database, "DATABASE_URL", "postgresql://example.invalid/otherdb")
+    assert app_module._users_has_is_active_column(FakePgSchemaConn("absent")) is False
+    assert len(app_module.app._users_is_active_cache) == 2
+
+    # 4. Activation / deactivation helper semantics
+    assert app_module._is_account_active({"id": 1, "role": "student", "is_active": 1}) is True
+    assert app_module._is_account_active({"id": 1, "role": "student", "is_active": 0}) is False
+    assert app_module._is_account_active({"id": 1, "role": "student", "is_active": "invalid"}) is False
+    assert app_module._is_account_active({"id": 1, "role": "student"}) is True
+    assert app_module._is_account_active(None) is False
+    assert app_module._is_account_active({}) is False
+    assert app_module._is_account_active("not-a-dict") is False

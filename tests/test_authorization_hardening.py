@@ -475,33 +475,42 @@ def test_demoted_disabled_deleted_admin_loses_submission_access(isolated_env, mo
     cur.execute("SELECT is_read FROM proctor_messages WHERE submission_id = 601")
     assert cur.fetchone()["is_read"] == 0
 
-    # 2. Demote admin (201) to 'student' in DB while keeping stale admin session cookie
+    # 2. Demote admin (201) to 'student' in DB while keeping stale admin session cookie -> 401 & session cleared
     cur.execute("UPDATE users SET role = 'student' WHERE id = 201")
     conn.commit()
     conn.close()
 
     headers_stale_admin = _set_session(client, 201, "admin", "", "")
-    assert client.get("/api/submission/601/proctor-messages").status_code == 403
-    assert client.get("/api/submission/601/mobile-status").status_code == 403
-    assert client.get("/api/submission/601/mobile-pair-token").status_code == 403
+    assert client.get("/api/submission/601/proctor-messages").status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+    headers_stale_admin = _set_session(client, 201, "admin", "", "")
+    assert client.get("/api/submission/601/mobile-status").status_code == 401
+    headers_stale_admin = _set_session(client, 201, "admin", "", "")
+    assert client.get("/api/submission/601/mobile-pair-token").status_code == 401
+    headers_stale_admin = _set_session(client, 201, "admin", "", "")
     assert client.post(
         "/api/submission/601/verify-face-ai",
         data={"snapshot_base64": b64_img},
         headers=headers_stale_admin,
-    ).status_code == 403
+    ).status_code == 401
+    headers_stale_admin = _set_session(client, 201, "admin", "", "")
     assert client.post(
         "/api/submission/601/upload-answer-image",
         data={"question_id": "1", "answer_image": (io.BytesIO(img_bytes), "ans.jpg")},
         content_type="multipart/form-data",
         headers=headers_stale_admin,
-    ).status_code == 403
-    assert client.get("/api/submission/602/proctor-messages").status_code == 403
-    assert client.get("/api/submission/602/mobile-status").status_code == 403
+    ).status_code == 401
+    headers_stale_admin = _set_session(client, 201, "admin", "", "")
+    assert client.get("/api/submission/602/proctor-messages").status_code == 401
+    headers_stale_admin = _set_session(client, 201, "admin", "", "")
+    assert client.get("/api/submission/602/mobile-status").status_code == 401
+    headers_stale_admin = _set_session(client, 201, "admin", "", "")
     assert client.post(
         "/api/submission/602/verify-face-ai",
         data={"snapshot_base64": b64_img},
         headers=headers_stale_admin,
-    ).status_code == 403
+    ).status_code == 401
     assert called["gemini"] == 0
 
     # 3. Restore role='admin' and disable account (is_active = 0) -> 401 across endpoints
@@ -901,3 +910,40 @@ def test_registration_db_failure_rolls_back_closes_and_clears_session(isolated_e
         assert sess.get("user_role") == "student"
         assert sess.get("session_token") and len(sess["session_token"]) >= 32
         assert sess.get("sync_cursor_seed") == 0
+
+
+def test_unauthorized_submission_access_audit_uses_trusted_proxy_ip(isolated_env):
+    """_record_unauthorized_submission_access must ignore spoofed leftmost X-Forwarded-For and rely on ProxyFix."""
+    client, _, _ = isolated_env
+    _set_session(client, 101, "student", "ROLL-A", "tok-a")
+
+    # Spoofed leftmost IP through trusted single proxy hop (ProxyFix x_for=1 resolves 203.0.113.77)
+    res_spoof = client.get(
+        "/api/submission/601/proctor-messages",
+        headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.77"},
+    )
+    assert res_spoof.status_code == 403
+
+    # Direct connection without X-Forwarded-For uses socket remote_addr (127.0.0.1)
+    res_direct = client.get("/api/submission/601/mobile-status")
+    assert res_direct.status_code == 403
+
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT source_ip, details_json FROM security_events "
+        "WHERE event_type = 'authorization.idor_attempt' ORDER BY id ASC"
+    )
+    rows = cur.fetchall()
+    conn.close()
+
+    assert len(rows) >= 2
+    ips = [r["source_ip"] for r in rows]
+    assert "203.0.113.77" in ips
+    assert "1.2.3.4" not in ips
+    assert "127.0.0.1" in ips
+    for r in rows:
+        details = r["details_json"] or ""
+        assert "tok-a" not in details
+        assert "ROLL-B" not in details
+        assert "Student B" not in details

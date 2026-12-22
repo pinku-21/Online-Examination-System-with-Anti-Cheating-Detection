@@ -29,6 +29,7 @@ Validates:
 import json
 import concurrent.futures
 import pytest
+import database
 from app import app
 from database import get_connection, init_db
 from security import (
@@ -46,9 +47,26 @@ from security import (
 
 
 @pytest.fixture(autouse=True)
-def setup_policy_db():
-    """Ensure database schema is fresh and clean."""
+def setup_policy_db(tmp_path, monkeypatch):
+    """Run every policy-engine test against an isolated temporary SQLite database."""
+    db_path = tmp_path / "test_policy_engine.db"
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    monkeypatch.setattr(database, "DB_PATH", str(db_path))
+    if hasattr(app, "_users_is_active_cache"):
+        app._users_is_active_cache.clear()
     init_db()
+    # Seed a benign local test user inside the isolated database only
+    conn = get_connection()
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO users (id, username, password_hash, role, full_name, active_session_token) "
+        "VALUES (1, 'policy_fixture_user', 'dummy-hash', 'student', 'Policy Test User', 'tok_fixture_untouched')"
+    )
+    conn.commit()
+    conn.close()
+    yield
+    if hasattr(app, "_users_is_active_cache"):
+        app._users_is_active_cache.clear()
 
 
 # 1. Policy Threshold Evaluation
@@ -518,8 +536,6 @@ def test_flask_review_endpoint_admin_success_and_identity_derivation():
     from werkzeug.security import generate_password_hash
     conn = get_connection()
     c = conn.cursor()
-    c.execute("DELETE FROM security_recommendations WHERE target_resource_id = 'tok_route_test'")
-    c.execute("DELETE FROM users WHERE id = 999")
     c.execute(
         "INSERT INTO users (id, username, password_hash, role, full_name) VALUES (999, 'test_policy_admin', ?, 'admin', 'Policy Admin')",
         (generate_password_hash("AdminPass123!"),)
@@ -527,53 +543,56 @@ def test_flask_review_endpoint_admin_success_and_identity_derivation():
     conn.commit()
     conn.close()
 
-    try:
-        assessment = RiskAssessment(
-            score=70,
-            level="HIGH",
-            scope="session",
-            target_id="tok_route_test",
-            event_ids=["evt_route_1"]
-        )
-        rec_ids = generate_security_recommendations(
-            assessment=assessment,
-            target_resource="session",
-            target_resource_id="tok_route_test",
-            target_actor_id=202
-        )
-        assert len(rec_ids) >= 1
-        target_rec_id = rec_ids[0]
+    assessment = RiskAssessment(
+        score=70,
+        level="HIGH",
+        scope="session",
+        target_id="tok_route_test",
+        event_ids=["evt_route_1"]
+    )
+    rec_ids = generate_security_recommendations(
+        assessment=assessment,
+        target_resource="session",
+        target_resource_id="tok_route_test",
+        target_actor_id=202
+    )
+    assert len(rec_ids) >= 1
+    target_rec_id = rec_ids[0]
 
-        client = app.test_client()
-        with client.session_transaction() as sess:
-            sess["user_id"] = 999  # Authenticated administrator ID
-            sess["user_role"] = "admin"
-            sess["csrf_token"] = "admin_valid_csrf_token_hex_abcdef1234567890"
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess["user_id"] = 999  # Authenticated administrator ID
+        sess["user_role"] = "admin"
+        sess["csrf_token"] = "admin_valid_csrf_token_hex_abcdef1234567890"
 
-        # Attempt to spoof reviewer_id in payload: route must derive reviewer_id from session (999), not payload (777)
-        resp = client.post(
-            f"/api/admin/security/recommendation/{target_rec_id}/review",
-            headers={"X-CSRF-Token": "admin_valid_csrf_token_hex_abcdef1234567890"},
-            json={
-                "action": "APPROVED",
-                "reviewer_id": 777,  # Spoofed parameter; must be ignored
-                "reviewer_role": "superadmin",
-                "notes": "Reviewed and approved by authenticated admin."
-            }
-        )
-        assert resp.status_code == 200
-        assert resp.get_json()["success"] is True
+    # Attempt to spoof reviewer_id in payload: route must derive reviewer_id from session (999), not payload (777)
+    resp = client.post(
+        f"/api/admin/security/recommendation/{target_rec_id}/review",
+        headers={"X-CSRF-Token": "admin_valid_csrf_token_hex_abcdef1234567890"},
+        json={
+            "action": "APPROVED",
+            "reviewer_id": 777,  # Spoofed parameter; must be ignored
+            "reviewer_role": "superadmin",
+            "notes": "Reviewed and approved by authenticated admin."
+        }
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["success"] is True
 
-        # Verify in DB that reviewed_by is strictly 999
-        rec = get_recommendation_details(target_rec_id)
-        assert rec["status"] == "APPROVED"
-        assert rec["reviewed_by"] == 999
-        assert rec["execution_notes"] == "Reviewed and approved by authenticated admin."
-    finally:
-        # Cleanup
-        conn = get_connection()
-        c = conn.cursor()
-        c.execute("DELETE FROM security_recommendations WHERE target_resource_id = 'tok_route_test'")
-        c.execute("DELETE FROM users WHERE id = 999")
-        conn.commit()
-        conn.close()
+    # Verify in DB that reviewed_by is strictly 999
+    rec = get_recommendation_details(target_rec_id)
+    assert rec["status"] == "APPROVED"
+    assert rec["reviewed_by"] == 999
+    assert rec["execution_notes"] == "Reviewed and approved by authenticated admin."
+
+
+def test_policy_suite_uses_isolated_temp_database():
+    """Confirm policy tests never point at the workspace examguard.db or a PostgreSQL URL."""
+    import os
+    assert database.DATABASE_URL == ""
+    assert os.path.basename(database.DB_PATH) == "test_policy_engine.db"
+    conn = get_connection()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) AS cnt FROM users")
+    assert c.fetchone()["cnt"] == 1
+    conn.close()
