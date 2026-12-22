@@ -515,51 +515,65 @@ def test_flask_review_endpoint_csrf_enforcement():
 
 def test_flask_review_endpoint_admin_success_and_identity_derivation():
     """Valid admin request succeeds, derives reviewer_id strictly from session, and ignores client-supplied spoofing."""
-    assessment = RiskAssessment(
-        score=70,
-        level="HIGH",
-        scope="session",
-        target_id="tok_route_test",
-        event_ids=["evt_route_1"]
-    )
-    rec_ids = generate_security_recommendations(
-        assessment=assessment,
-        target_resource="session",
-        target_resource_id="tok_route_test",
-        target_actor_id=202
-    )
-    assert len(rec_ids) >= 1
-    target_rec_id = rec_ids[0]
-
-    client = app.test_client()
-    with client.session_transaction() as sess:
-        sess["user_id"] = 999  # Authenticated administrator ID
-        sess["user_role"] = "admin"
-        sess["csrf_token"] = "admin_valid_csrf_token_hex_abcdef1234567890"
-
-    # Attempt to spoof reviewer_id in payload: route must derive reviewer_id from session (999), not payload (777)
-    resp = client.post(
-        f"/api/admin/security/recommendation/{target_rec_id}/review",
-        headers={"X-CSRF-Token": "admin_valid_csrf_token_hex_abcdef1234567890"},
-        json={
-            "action": "APPROVED",
-            "reviewer_id": 777,  # Spoofed parameter; must be ignored
-            "reviewer_role": "superadmin",
-            "notes": "Reviewed and approved by authenticated admin."
-        }
-    )
-    assert resp.status_code == 200
-    assert resp.get_json()["success"] is True
-
-    # Verify in DB that reviewed_by is strictly 999
-    rec = get_recommendation_details(target_rec_id)
-    assert rec["status"] == "APPROVED"
-    assert rec["reviewed_by"] == 999
-    assert rec["execution_notes"] == "Reviewed and approved by authenticated admin."
-
-    # Cleanup
+    from werkzeug.security import generate_password_hash
     conn = get_connection()
     c = conn.cursor()
     c.execute("DELETE FROM security_recommendations WHERE target_resource_id = 'tok_route_test'")
+    c.execute("DELETE FROM users WHERE id = 999")
+    c.execute(
+        "INSERT INTO users (id, username, password_hash, role, full_name) VALUES (999, 'test_policy_admin', ?, 'admin', 'Policy Admin')",
+        (generate_password_hash("AdminPass123!"),)
+    )
     conn.commit()
     conn.close()
+
+    try:
+        assessment = RiskAssessment(
+            score=70,
+            level="HIGH",
+            scope="session",
+            target_id="tok_route_test",
+            event_ids=["evt_route_1"]
+        )
+        rec_ids = generate_security_recommendations(
+            assessment=assessment,
+            target_resource="session",
+            target_resource_id="tok_route_test",
+            target_actor_id=202
+        )
+        assert len(rec_ids) >= 1
+        target_rec_id = rec_ids[0]
+
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess["user_id"] = 999  # Authenticated administrator ID
+            sess["user_role"] = "admin"
+            sess["csrf_token"] = "admin_valid_csrf_token_hex_abcdef1234567890"
+
+        # Attempt to spoof reviewer_id in payload: route must derive reviewer_id from session (999), not payload (777)
+        resp = client.post(
+            f"/api/admin/security/recommendation/{target_rec_id}/review",
+            headers={"X-CSRF-Token": "admin_valid_csrf_token_hex_abcdef1234567890"},
+            json={
+                "action": "APPROVED",
+                "reviewer_id": 777,  # Spoofed parameter; must be ignored
+                "reviewer_role": "superadmin",
+                "notes": "Reviewed and approved by authenticated admin."
+            }
+        )
+        assert resp.status_code == 200
+        assert resp.get_json()["success"] is True
+
+        # Verify in DB that reviewed_by is strictly 999
+        rec = get_recommendation_details(target_rec_id)
+        assert rec["status"] == "APPROVED"
+        assert rec["reviewed_by"] == 999
+        assert rec["execution_notes"] == "Reviewed and approved by authenticated admin."
+    finally:
+        # Cleanup
+        conn = get_connection()
+        c = conn.cursor()
+        c.execute("DELETE FROM security_recommendations WHERE target_resource_id = 'tok_route_test'")
+        c.execute("DELETE FROM users WHERE id = 999")
+        conn.commit()
+        conn.close()
