@@ -337,13 +337,49 @@ def user_can_access_submission(submission, user_session=None, live_user=None):
         except (TypeError, ValueError):
             return False
 
-    # Legacy submission fallback (user_id is NULL/empty): require strict validated roll_number match
+    # Legacy submission fallback (user_id is NULL/empty): require unambiguous single active student owner
     sub_roll = str(row_get(submission, "roll_number") or "").strip().upper()
     sess_roll = str(sess.get("roll_number") or "").strip().upper()
-    if not sub_roll or not sess_roll:
+    if not sub_roll or not sess_roll or sub_roll != sess_roll:
         return False
 
-    return sub_roll == sess_roll
+    conn = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        if _users_has_is_active_column(conn):
+            cursor.execute(
+                "SELECT id, role, is_active FROM users WHERE LOWER(TRIM(roll_number)) = LOWER(?) LIMIT 2",
+                (sub_roll,),
+            )
+        else:
+            cursor.execute(
+                "SELECT id, role FROM users WHERE LOWER(TRIM(roll_number)) = LOWER(?) LIMIT 2",
+                (sub_roll,),
+            )
+        matches = cursor.fetchall()
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    # Deny if no account matches or multiple accounts share this roll number
+    if len(matches) != 1:
+        return False
+
+    owner = dict(matches[0])
+    if not _is_account_active(owner):
+        return False
+    if (owner.get("role") or "").strip().lower() != "student":
+        return False
+    try:
+        return int(owner["id"]) == int(auth_uid)
+    except (TypeError, ValueError):
+        return False
 
 
 def _record_unauthorized_submission_access(submission_id, reason="Unauthorized submission access blocked"):
@@ -701,7 +737,7 @@ def _verify_device_switch_status_token(token, request_id, student_id, now_ts=Non
         return False
 
     current_ts = int(time.time()) if now_ts is None else int(now_ts)
-    if current_ts > expires_at:
+    if current_ts >= expires_at:
         return False
 
     msg = f"EXAMGUARD_DS_STATUS_V2:{int(request_id)}:{int(student_id)}:{expires_at}".encode("utf-8")
@@ -1401,7 +1437,37 @@ def register():
                           roll_number=roll_number, class_name=class_name,
                           profile_photo=profile_photo_url)
         if res.get("success"):
-            # Sign in the new student with the same session rotation & single-device token protection as /login
+            new_session_token = secrets.token_hex(20)
+            sync_cursor_seed = 0
+            conn_reg = None
+            try:
+                conn_reg = get_connection()
+                cur_reg = conn_reg.cursor()
+                cur_reg.execute(
+                    "UPDATE users SET active_session_token = ? WHERE id = ?",
+                    (new_session_token, res["user_id"])
+                )
+                cur_reg.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM student_sync_events")
+                max_ev_row = cur_reg.fetchone()
+                sync_cursor_seed = (row_get(max_ev_row, "max_id", 0) or 0)
+                conn_reg.commit()
+            except Exception:
+                if conn_reg is not None:
+                    try:
+                        conn_reg.rollback()
+                    except Exception:
+                        pass
+                session.clear()
+                flash("Your account was created, but sign-in could not be completed. Please log in to continue.", "warning")
+                return redirect(url_for("login"))
+            finally:
+                if conn_reg is not None:
+                    try:
+                        conn_reg.close()
+                    except Exception:
+                        pass
+
+            # Sign in the new student only after DB commit succeeds, preserving rotation & single-device token
             session.clear()
             session["user_id"] = res["user_id"]
             session["username"] = res["username"]
@@ -1410,20 +1476,11 @@ def register():
             session["roll_number"] = res.get("roll_number") or ""
             session["class_name"] = res.get("class_name") or ""
             session["profile_photo"] = profile_photo_url or ""
+            session["sync_cursor_seed"] = sync_cursor_seed
 
             rotate_session()
-
-            conn_reg = get_connection()
-            cur_reg = conn_reg.cursor()
-            cur_reg.execute(
-                "UPDATE users SET active_session_token = ? WHERE id = ?",
-                (session["session_token"], res["user_id"])
-            )
-            cur_reg.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM student_sync_events")
-            max_ev_row = cur_reg.fetchone()
-            session["sync_cursor_seed"] = (row_get(max_ev_row, "max_id", 0) or 0)
-            conn_reg.commit()
-            conn_reg.close()
+            # Keep session token synchronized with the token committed to users.active_session_token
+            session["session_token"] = new_session_token
 
             flash(f"Welcome, {full_name}! Your account has been created successfully.", "success")
             return redirect(url_for("student_dashboard"))
@@ -7004,7 +7061,8 @@ def api_admin_device_switch_history():
 @app.route("/api/student/request-device-switch", methods=["POST"])
 def api_student_request_device_switch():
     """Candidate creates a backend request to switch devices during an active exam attempt."""
-    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "127.0.0.1").split(",")[0].strip()
+    # Trust Werkzeug ProxyFix (x_for=1) instead of raw client-controlled leftmost X-Forwarded-For
+    client_ip = (request.remote_addr or "127.0.0.1").strip()
 
     # IP-based brute-force lockout (shared with /login)
     locked, rem_secs = is_ip_locked_out(client_ip)
@@ -7209,6 +7267,17 @@ def api_student_device_switch_status(request_id):
         if _is_account_active(live_user):
             live_role = (live_user.get("role") or "").strip().lower()
             if live_role == "admin":
+                session_role = (session.get("user_role") or "").strip().lower()
+                if session_role != "admin":
+                    session.clear()
+                    return jsonify({"success": False, "error": "Invalid administrator session. Please sign in again."}), 401
+                try:
+                    valid, timeout_msg = check_session_validity()
+                except (TypeError, ValueError):
+                    valid, timeout_msg = False, "Invalid session. Please sign in again."
+                if not valid:
+                    session.clear()
+                    return jsonify({"success": False, "error": timeout_msg or "Session expired. Please sign in again."}), 401
                 authorized = True
             elif live_role == "student" and int(auth_uid) == int(req_student_id):
                 # Enforce single-device check for authenticated student polling

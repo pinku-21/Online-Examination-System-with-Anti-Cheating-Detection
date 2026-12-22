@@ -215,10 +215,11 @@ def test_legacy_face_verification_rejects_duplicate_roll_numbers(phase2_env, mon
     monkeypatch.setattr(app_module, "verify_faces_with_gemini", fake_verify)
     b64_img = "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode("ascii")
 
-    # Both student and admin MUST get 409 Conflict for duplicate-roll legacy submission (802)
+    # Student with ambiguous duplicate roll MUST be denied 403 at ownership check (no AI call, no snapshot saved);
+    # admin passes ownership check and MUST still get 409 Conflict on ambiguous reference-photo lookup.
     headers_b = _set_sess(client, 303, "student", "DUP-ROLL", "tok-p2-b")
     res_stu = client.post("/api/submission/802/verify-face-ai", data={"snapshot_base64": b64_img}, headers=headers_b)
-    assert res_stu.status_code == 409
+    assert res_stu.status_code == 403
     assert called["ai"] == 0
 
     headers_admin = _set_sess(client, 301, "admin")
@@ -499,9 +500,15 @@ def test_device_switch_status_token_expiry_binding_and_account_checks(phase2_env
     # 3. Missing token without session -> 401
     assert client.get("/api/student/device-switch-status/901").status_code == 401
 
-    # 4. Expired token -> 403
+    # 4. Expired token (at or after expiration time) -> rejected
+    exact_exp_tok = app_module._make_device_switch_status_token(901, 302, ttl_seconds=60, now_ts=now_ts - 60)
+    assert app_module._verify_device_switch_status_token(exact_exp_tok, 901, 302, now_ts=now_ts - 1) is True
+    assert app_module._verify_device_switch_status_token(exact_exp_tok, 901, 302, now_ts=now_ts) is False
+    assert app_module._verify_device_switch_status_token(exact_exp_tok, 901, 302, now_ts=now_ts + 1) is False
     expired_tok = app_module._make_device_switch_status_token(901, 302, ttl_seconds=60, now_ts=now_ts - 120)
-    assert client.get("/api/student/device-switch-status/901", headers={"X-Status-Token": expired_tok}).status_code == 403
+    res_expired = client.get("/api/student/device-switch-status/901", headers={"X-Status-Token": expired_tok})
+    assert res_expired.status_code == 403
+    assert expired_tok not in res_expired.get_data(as_text=True)
 
     # 5. Modified expiry timestamp or signature -> 403
     tampered_exp = f"{int(exp_part) + 3600}.{sig_part}"
@@ -798,3 +805,105 @@ def test_request_device_switch_rejects_disabled_or_deleted_student(phase2_env, m
     assert ok_body["success"] is True
     assert ok_body["request_id"] == 921
     assert ok_body["status_token"]
+
+
+def test_device_switch_status_admin_session_validity(phase2_env):
+    """Admin access on /api/student/device-switch-status must enforce check_session_validity()."""
+    from security.session_security import ADMIN_IDLE_TIMEOUT_SECONDS, ADMIN_ABSOLUTE_LIFETIME_SECONDS
+    client, _, _ = phase2_env
+    now_ts = int(time.time())
+
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO device_switch_requests (id, student_id, exam_id, submission_id, status) "
+        "VALUES (931, 302, 701, 801, 'pending')"
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Valid admin session -> 200
+    _set_sess(client, 301, "admin")
+    assert client.get("/api/student/device-switch-status/931").status_code == 200
+
+    # 2. Idle-expired admin session -> 401 and session cleared
+    with client.session_transaction() as sess:
+        sess["_last_active"] = now_ts - ADMIN_IDLE_TIMEOUT_SECONDS - 10
+    res_idle = client.get("/api/student/device-switch-status/931")
+    assert res_idle.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 3. Absolute-lifetime-expired admin session -> 401 and session cleared
+    _set_sess(client, 301, "admin")
+    with client.session_transaction() as sess:
+        sess["_created_at"] = now_ts - ADMIN_ABSOLUTE_LIFETIME_SECONDS - 10
+    res_abs = client.get("/api/student/device-switch-status/931")
+    assert res_abs.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 4. Invalid admin session (corrupted timestamp & mismatched session role) -> 401 and session cleared
+    _set_sess(client, 301, "admin")
+    with client.session_transaction() as sess:
+        sess["_last_active"] = "corrupted-ts"
+    res_corrupt = client.get("/api/student/device-switch-status/931")
+    assert res_corrupt.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    _set_sess(client, 301, "student")
+    res_role_mismatch = client.get("/api/student/device-switch-status/931")
+    assert res_role_mismatch.status_code == 401
+    with client.session_transaction() as sess:
+        assert not sess.get("user_id")
+
+    # 5. Valid student ownership and signed-token polling remain intact
+    _set_sess(client, 302, "student", "UNIQ-A", "tok-p2-a")
+    assert client.get("/api/student/device-switch-status/931").status_code == 200
+    client.get("/logout")
+    tok = app_module._make_device_switch_status_token(931, 302, now_ts=now_ts)
+    assert client.get("/api/student/device-switch-status/931", headers={"X-Status-Token": tok}).status_code == 200
+
+
+def test_device_switch_rate_limit_ignores_spoofed_xff_leftmost_ip(phase2_env):
+    """Rotating spoofed leftmost X-Forwarded-For entries must not bypass rate limits or lockout behind ProxyFix(x_for=1)."""
+    client, _, _ = phase2_env
+
+    client.get("/login")
+    with client.session_transaction() as sess:
+        csrf = sess["csrf_token"]
+
+    # 1. Burst throttle must group by trusted proxy IP (203.0.113.10), not spoofed leftmost XFF
+    r1 = client.post(
+        "/api/student/request-device-switch",
+        json={"identifier": "p2_stu_a", "password": "StrongPass123!", "exam_id": 701, "submission_id": 801},
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost", "X-Forwarded-For": "1.1.1.1, 203.0.113.10"},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/api/student/request-device-switch",
+        json={"identifier": "p2_stu_a", "password": "StrongPass123!", "exam_id": 701, "submission_id": 801},
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost", "X-Forwarded-For": "2.2.2.2, 203.0.113.10"},
+    )
+    assert r2.status_code == 429
+
+    # 2. Brute-force IP lockout must still trigger across rotating spoofed leftmost XFF values
+    for i in range(6):
+        with app_module._rate_limit_lock:
+            app_module._api_last_request.clear()
+        rb = client.post(
+            "/api/student/request-device-switch",
+            json={"identifier": "p2_stu_a", "password": "WrongPassword123!", "exam_id": 701, "submission_id": 801},
+            headers={"X-CSRF-Token": csrf, "Origin": "http://localhost", "X-Forwarded-For": f"10.0.0.{i + 1}, 203.0.113.20"},
+        )
+        assert rb.status_code == 401
+
+    with app_module._rate_limit_lock:
+        app_module._api_last_request.clear()
+    r_locked = client.post(
+        "/api/student/request-device-switch",
+        json={"identifier": "p2_stu_a", "password": "StrongPass123!", "exam_id": 701, "submission_id": 801},
+        headers={"X-CSRF-Token": csrf, "Origin": "http://localhost", "X-Forwarded-For": "10.0.0.99, 203.0.113.20"},
+    )
+    assert r_locked.status_code == 429
