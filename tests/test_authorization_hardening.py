@@ -551,6 +551,15 @@ def test_demoted_disabled_deleted_admin_loses_submission_access(isolated_env, mo
             headers=headers_deleted,
         ).status_code == 401
         assert called["gemini"] == 0
+        headers_deleted = _set_session(client, 201, "admin", "", "")
+        assert client.post(
+            "/api/submission/601/upload-answer-image",
+            data={"question_id": "1", "answer_image": (io.BytesIO(img_bytes), "ans.jpg")},
+            content_type="multipart/form-data",
+            headers=headers_deleted,
+        ).status_code == 401
+        _set_session(client, 201, "admin", "", "")
+        assert client.get("/api/submission/601/mobile-pair-token").status_code == 401
 
         # 5. Normal student modern & legacy ownership still works
         headers_b = _set_session(client, 102, "student", "ROLL-B", "tok-b")
