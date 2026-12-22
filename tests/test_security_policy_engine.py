@@ -29,6 +29,7 @@ Validates:
 import json
 import concurrent.futures
 import pytest
+import database
 from app import app
 from database import get_connection, init_db
 from security import (
@@ -46,9 +47,26 @@ from security import (
 
 
 @pytest.fixture(autouse=True)
-def setup_policy_db():
-    """Ensure database schema is fresh and clean."""
+def setup_policy_db(tmp_path, monkeypatch):
+    """Run every policy-engine test against an isolated temporary SQLite database."""
+    db_path = tmp_path / "test_policy_engine.db"
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    monkeypatch.setattr(database, "DB_PATH", str(db_path))
+    if hasattr(app, "_users_is_active_cache"):
+        app._users_is_active_cache.clear()
     init_db()
+    # Seed a benign local test user inside the isolated database only
+    conn = get_connection()
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO users (id, username, password_hash, role, full_name, active_session_token) "
+        "VALUES (1, 'policy_fixture_user', 'dummy-hash', 'student', 'Policy Test User', 'tok_fixture_untouched')"
+    )
+    conn.commit()
+    conn.close()
+    yield
+    if hasattr(app, "_users_is_active_cache"):
+        app._users_is_active_cache.clear()
 
 
 # 1. Policy Threshold Evaluation
@@ -515,6 +533,16 @@ def test_flask_review_endpoint_csrf_enforcement():
 
 def test_flask_review_endpoint_admin_success_and_identity_derivation():
     """Valid admin request succeeds, derives reviewer_id strictly from session, and ignores client-supplied spoofing."""
+    from werkzeug.security import generate_password_hash
+    conn = get_connection()
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO users (id, username, password_hash, role, full_name) VALUES (999, 'test_policy_admin', ?, 'admin', 'Policy Admin')",
+        (generate_password_hash("AdminPass123!"),)
+    )
+    conn.commit()
+    conn.close()
+
     assessment = RiskAssessment(
         score=70,
         level="HIGH",
@@ -557,9 +585,14 @@ def test_flask_review_endpoint_admin_success_and_identity_derivation():
     assert rec["reviewed_by"] == 999
     assert rec["execution_notes"] == "Reviewed and approved by authenticated admin."
 
-    # Cleanup
+
+def test_policy_suite_uses_isolated_temp_database():
+    """Confirm policy tests never point at the workspace examguard.db or a PostgreSQL URL."""
+    import os
+    assert database.DATABASE_URL == ""
+    assert os.path.basename(database.DB_PATH) == "test_policy_engine.db"
     conn = get_connection()
     c = conn.cursor()
-    c.execute("DELETE FROM security_recommendations WHERE target_resource_id = 'tok_route_test'")
-    conn.commit()
+    c.execute("SELECT COUNT(*) AS cnt FROM users")
+    assert c.fetchone()["cnt"] == 1
     conn.close()

@@ -277,6 +277,133 @@ def row_get(record, key, default=None):
     except Exception:
         return getattr(record, key, default)
 
+
+def user_can_access_submission(submission, user_session=None, live_user=None):
+    """
+    Fail-closed authorization helper checking whether the authenticated user
+    may access a submission record.
+
+    - Strictly uses authenticated Flask session identity (never request parameters).
+    - Resolves live account status and role via _get_live_user_account_state()
+      (cached per request on Flask `g`) unless an explicit `live_user` dict is supplied.
+    - Deleted, disabled, or invalid live account records always fail closed (False).
+    - Grants admin-level access strictly when the live database role is 'admin'
+      (never trusts a potentially stale session['user_role']).
+    - For live role 'student':
+      * Modern submission (user_id present): requires exact integer match with session['user_id'].
+      * Legacy submission (user_id is NULL or empty): requires both submission roll_number
+        and session roll_number to be non-empty and match case-insensitively after trim.
+    - All other roles or missing/ambiguous states fail closed (False).
+    """
+    if submission is None:
+        return False
+
+    sess = user_session if user_session is not None else session
+    auth_uid = sess.get("user_id")
+    if not auth_uid:
+        return False
+
+    if live_user is None:
+        try:
+            account_state = _get_live_user_account_state(auth_uid)
+        except Exception:
+            return False
+    else:
+        account_state = live_user
+
+    if not isinstance(account_state, dict) or not _is_account_active(account_state):
+        return False
+
+    try:
+        if account_state.get("id") is None or int(account_state["id"]) != int(auth_uid):
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    live_role = (account_state.get("role") or "").strip().lower()
+    if not live_role:
+        return False
+
+    if live_role == "admin":
+        return True
+
+    if live_role != "student":
+        return False
+
+    sub_uid = row_get(submission, "user_id")
+    if sub_uid is not None and str(sub_uid).strip() != "":
+        try:
+            return int(sub_uid) == int(auth_uid)
+        except (TypeError, ValueError):
+            return False
+
+    # Legacy submission fallback (user_id is NULL/empty): require unambiguous single active student owner
+    sub_roll = str(row_get(submission, "roll_number") or "").strip().upper()
+    sess_roll = str(sess.get("roll_number") or "").strip().upper()
+    if not sub_roll or not sess_roll or sub_roll != sess_roll:
+        return False
+
+    conn = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        has_is_active = _users_has_is_active_column(conn)
+        if has_is_active is None:
+            return False
+        if has_is_active:
+            cursor.execute(
+                "SELECT id, role, is_active FROM users WHERE LOWER(TRIM(roll_number)) = LOWER(?) LIMIT 2",
+                (sub_roll,),
+            )
+        else:
+            cursor.execute(
+                "SELECT id, role FROM users WHERE LOWER(TRIM(roll_number)) = LOWER(?) LIMIT 2",
+                (sub_roll,),
+            )
+        matches = cursor.fetchall()
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    # Deny if no account matches or multiple accounts share this roll number
+    if len(matches) != 1:
+        return False
+
+    owner = dict(matches[0])
+    if not _is_account_active(owner):
+        return False
+    if (owner.get("role") or "").strip().lower() != "student":
+        return False
+    try:
+        return int(owner["id"]) == int(auth_uid)
+    except (TypeError, ValueError):
+        return False
+
+
+def _record_unauthorized_submission_access(submission_id, reason="Unauthorized submission access blocked"):
+    """Records an authorization event without logging PII, credentials, or biometric data."""
+    # Rely on Werkzeug ProxyFix (x_for=1) instead of raw client-controlled leftmost X-Forwarded-For
+    client_ip = (request.remote_addr or "127.0.0.1").strip()
+    record_security_event(
+        event_type="authorization.idor_attempt",
+        severity="HIGH",
+        event_category="authorization",
+        actor_id=session.get("user_id"),
+        actor_role=session.get("user_role"),
+        target_resource="submission",
+        target_resource_id=str(submission_id),
+        source_ip=client_ip,
+        user_agent=request.user_agent.string if request.user_agent else None,
+        endpoint=request.path,
+        details={"reason": reason}
+    )
+
+
 def _canonical_answers_digest(answers_json):
     """Return a stable SHA-256 digest for submitted answers, regardless of JSON key order."""
     if answers_json in (None, ""):
@@ -496,6 +623,154 @@ def decode_canary_watermark(text):
 
 # --- AUTHENTICATION & ACCESS CONTROL HELPERS ---
 
+def _users_has_is_active_column(conn):
+    """
+    Checks once per active DB target whether users.is_active exists (no DDL / no prod migration).
+    Returns:
+        True  - column exists (cached)
+        False - column genuinely does not exist (cached)
+        None  - schema inspection failed (not cached; callers must fail closed)
+    """
+    try:
+        import database as _db_mod
+        db_url = _db_mod.DATABASE_URL or ""
+        if db_url:
+            db_target = hashlib.sha256(db_url.encode("utf-8")).hexdigest()[:16]
+            cache_key = ("pg", db_target)
+        else:
+            cache_key = ("sqlite", os.path.abspath(_db_mod.DB_PATH))
+    except Exception:
+        return None
+
+    if not hasattr(app, "_users_is_active_cache"):
+        app._users_is_active_cache = {}
+    if cache_key in app._users_is_active_cache:
+        return app._users_is_active_cache[cache_key]
+
+    try:
+        cur = conn.cursor()
+        import database as _db_mod
+        if _db_mod.DATABASE_URL:
+            cur.execute("""
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'users'
+                  AND column_name = 'is_active'
+                LIMIT 1
+            """)
+            has_col = cur.fetchone() is not None
+        else:
+            rows = cur.execute("PRAGMA table_info(users)").fetchall()
+            if not rows:
+                return None
+            cols = {
+                (r["name"] if isinstance(r, dict) or hasattr(r, "keys") else r[1])
+                for r in rows
+            }
+            has_col = "is_active" in cols
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+
+    app._users_is_active_cache[cache_key] = has_col
+    return has_col
+
+
+def _get_live_user_account_state(user_id):
+    """
+    Fetches minimal live account state (id, role, active_session_token, optional is_active)
+    from the database and caches it on Flask `g` for the duration of the current request
+    so protected decorators do not perform duplicate DB lookups per request.
+    Never fetches password hashes or MFA secrets.
+    Returns None (fail closed) if account does not exist or schema inspection fails.
+    """
+    from flask import g
+    cache_map = getattr(g, "_examguard_live_users", None)
+    if cache_map is None:
+        cache_map = {}
+        g._examguard_live_users = cache_map
+    if user_id in cache_map:
+        return cache_map[user_id]
+
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        has_is_active = _users_has_is_active_column(conn)
+        if has_is_active is None:
+            return None
+        if has_is_active:
+            cursor.execute("SELECT id, role, active_session_token, is_active FROM users WHERE id = ?", (user_id,))
+        else:
+            cursor.execute("SELECT id, role, active_session_token FROM users WHERE id = ?", (user_id,))
+        row = cursor.fetchone()
+        state = dict(row) if row else None
+    finally:
+        conn.close()
+
+    cache_map[user_id] = state
+    return state
+
+
+def _is_account_active(user_state):
+    """Returns False if the user record is missing, invalid, or explicitly deactivated."""
+    if not isinstance(user_state, dict) or not user_state:
+        return False
+    if "is_active" in user_state and user_state["is_active"] is not None:
+        try:
+            return int(user_state["is_active"]) == 1
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+DEVICE_SWITCH_STATUS_TOKEN_TTL_SECONDS = 900  # 15 minutes
+
+
+def _get_device_switch_status_signing_key():
+    """Derives a domain-separated HMAC-SHA256 signing key from app.secret_key."""
+    return hmac.new(
+        app.secret_key.encode("utf-8"),
+        b"ExamGuard::device-switch-status-token::v1",
+        hashlib.sha256,
+    ).digest()
+
+
+def _make_device_switch_status_token(request_id, student_id, ttl_seconds=DEVICE_SWITCH_STATUS_TOKEN_TTL_SECONDS, now_ts=None):
+    """Generates a time-limited HMAC-SHA256 token bound to (request_id, student_id, expires_at)."""
+    issued_ts = int(time.time()) if now_ts is None else int(now_ts)
+    expires_at = issued_ts + int(ttl_seconds)
+    msg = f"EXAMGUARD_DS_STATUS_V2:{int(request_id)}:{int(student_id)}:{expires_at}".encode("utf-8")
+    sig = hmac.new(_get_device_switch_status_signing_key(), msg, hashlib.sha256).hexdigest()
+    return f"{expires_at}.{sig}"
+
+
+def _verify_device_switch_status_token(token, request_id, student_id, now_ts=None):
+    """Verifies token format, 15-minute expiry, and constant-time HMAC signature."""
+    if not token or not isinstance(token, str):
+        return False
+    parts = token.strip().split(".")
+    if len(parts) != 2:
+        return False
+    exp_str, sig_hex = parts
+    if not exp_str.isascii() or not exp_str.isdigit() or not sig_hex:
+        return False
+    try:
+        expires_at = int(exp_str)
+    except (TypeError, ValueError):
+        return False
+
+    current_ts = int(time.time()) if now_ts is None else int(now_ts)
+    if current_ts >= expires_at:
+        return False
+
+    msg = f"EXAMGUARD_DS_STATUS_V2:{int(request_id)}:{int(student_id)}:{expires_at}".encode("utf-8")
+    expected = hmac.new(_get_device_switch_status_signing_key(), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig_hex, expected)
+
+
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
@@ -506,17 +781,46 @@ def login_required(f):
             flash("Please sign in to access this page.", "warning")
             return redirect(url_for("login", next=request.path))
 
+        # Verify live account exists and is active (cached per request on Flask g)
+        live_user = _get_live_user_account_state(user_id)
+        if not _is_account_active(live_user):
+            session.clear()
+            if request.path.startswith("/api/") or request.is_json:
+                return jsonify({"success": False, "error": "Your account is no longer active. Please contact an administrator."}), 401
+            flash("Your account is no longer active. Please sign in again.", "danger")
+            return redirect(url_for("login"))
+
+        live_role = (live_user.get("role") or "").strip().lower()
+        session_role = (session.get("user_role") or "").strip().lower()
+        if not live_role or not session_role or session_role != live_role:
+            session.clear()
+            record_security_event(
+                event_type="session.revocation_violation",
+                severity="HIGH",
+                event_category="session",
+                actor_id=user_id,
+                actor_role=live_role or "unknown",
+                source_ip=(request.remote_addr or "127.0.0.1").strip(),
+                user_agent=request.user_agent.string if request.user_agent else None,
+                endpoint=request.path,
+                details={
+                    "session_role": session_role or "missing",
+                    "live_role": live_role or "missing",
+                    "reason": "Stale session role mismatch against live database role"
+                }
+            )
+            if request.path.startswith("/api/") or request.is_json:
+                return jsonify({"success": False, "error": "Your account role has changed. Please sign in again."}), 401
+            flash("Your account role has changed. Please sign in again.", "warning")
+            return redirect(url_for("login"))
+
         # Single-device session verification for students
-        if session.get("user_role") == "student":
+        if live_role == "student":
             my_token = session.get("session_token")
             if my_token:
-                conn = get_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT active_session_token FROM users WHERE id = ?", (user_id,))
-                urow = cursor.fetchone()
-                conn.close()
+                active_token = (live_user.get("active_session_token") or "")
                 # If active_session_token was cleared (terminated by tutor) or rotated (device replaced):
-                if urow and (urow["active_session_token"] != my_token or not urow["active_session_token"]):
+                if active_token != my_token or not active_token:
                     session.clear()
                     if request.path.startswith("/api/") or request.is_json:
                         return jsonify({
@@ -710,6 +1014,50 @@ def admin_required(f):
                 return jsonify({"success": False, "error": "Access Restricted: Only Admin / Tutor accounts can access this endpoint."}), 403
             flash("Access Restricted: Only Admin / Tutor accounts can access this section.", "danger")
             return redirect(url_for("student_dashboard"))
+
+        # Verify live account exists, is active, and still holds 'admin' role in DB (cached per request)
+        live_user = _get_live_user_account_state(session.get("user_id"))
+        if not _is_account_active(live_user):
+            actor_id = session.get("user_id")
+            session.clear()
+            client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "127.0.0.1").split(",")[0].strip()
+            record_security_event(
+                event_type="session.revocation_violation",
+                severity="HIGH",
+                event_category="session",
+                actor_id=actor_id,
+                actor_role="admin",
+                source_ip=client_ip,
+                user_agent=request.user_agent.string if request.user_agent else None,
+                endpoint=request.path,
+                details={"reason": "Deleted or deactivated admin account attempted access"}
+            )
+            if request.path.startswith("/api/") or request.is_json:
+                return jsonify({"success": False, "error": "Admin account is inactive or no longer exists. Please sign in again."}), 401
+            flash("Your administrator account is no longer active. Please sign in again.", "danger")
+            return redirect(url_for("login", role="admin"))
+
+        live_role = (live_user.get("role") or "").strip().lower()
+        if live_role != "admin":
+            actor_id = session.get("user_id")
+            session.clear()
+            client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "127.0.0.1").split(",")[0].strip()
+            record_security_event(
+                event_type="authorization.unauthorized_access",
+                severity="HIGH",
+                event_category="authorization",
+                actor_id=actor_id,
+                actor_role=live_role or "unknown",
+                source_ip=client_ip,
+                user_agent=request.user_agent.string if request.user_agent else None,
+                endpoint=request.path,
+                details={"target_role": "admin", "reason": "Demoted account attempted admin access with stale session"}
+            )
+            if request.path.startswith("/api/") or request.is_json:
+                return jsonify({"success": False, "error": "Access Restricted: Administrator privileges have been revoked."}), 403
+            flash("Your administrator privileges have been revoked. Please sign in again.", "danger")
+            return redirect(url_for("login"))
+
         return f(*args, **kwargs)
     return decorated_function
 
@@ -1138,16 +1486,51 @@ def register():
                           roll_number=roll_number, class_name=class_name,
                           profile_photo=profile_photo_url)
         if res.get("success"):
-            # Sign in the new student automatically
+            new_session_token = secrets.token_hex(20)
+            sync_cursor_seed = 0
+            conn_reg = None
+            try:
+                conn_reg = get_connection()
+                cur_reg = conn_reg.cursor()
+                cur_reg.execute(
+                    "UPDATE users SET active_session_token = ? WHERE id = ?",
+                    (new_session_token, res["user_id"])
+                )
+                cur_reg.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM student_sync_events")
+                max_ev_row = cur_reg.fetchone()
+                sync_cursor_seed = (row_get(max_ev_row, "max_id", 0) or 0)
+                conn_reg.commit()
+            except Exception:
+                if conn_reg is not None:
+                    try:
+                        conn_reg.rollback()
+                    except Exception:
+                        pass
+                session.clear()
+                flash("Your account was created, but sign-in could not be completed. Please log in to continue.", "warning")
+                return redirect(url_for("login"))
+            finally:
+                if conn_reg is not None:
+                    try:
+                        conn_reg.close()
+                    except Exception:
+                        pass
+
+            # Sign in the new student only after DB commit succeeds, preserving rotation & single-device token
             session.clear()
             session["user_id"] = res["user_id"]
             session["username"] = res["username"]
             session["user_name"] = res["full_name"]
             session["user_role"] = "student"
-            session["roll_number"] = res["roll_number"]
-            session["class_name"] = res.get("class_name", "")
-            if profile_photo_url:
-                session["profile_photo"] = profile_photo_url
+            session["roll_number"] = res.get("roll_number") or ""
+            session["class_name"] = res.get("class_name") or ""
+            session["profile_photo"] = profile_photo_url or ""
+            session["sync_cursor_seed"] = sync_cursor_seed
+
+            rotate_session()
+            # Keep session token synchronized with the token committed to users.active_session_token
+            session["session_token"] = new_session_token
+
             flash(f"Welcome, {full_name}! Your account has been created successfully.", "success")
             return redirect(url_for("student_dashboard"))
         else:
@@ -1783,8 +2166,9 @@ def api_parse_pasted_questions():
 
 
 @app.route("/api/job-status/<job_id>", methods=["GET"])
+@admin_required
 def api_job_status(job_id):
-    """Poll endpoint: returns job status and result when ready (checks memory first, then DB)."""
+    """Poll endpoint: returns job status and result when ready (admin/tutor only)."""
     # 1. Check local worker memory
     with _job_lock:
         job = _job_store.get(job_id)
@@ -1848,12 +2232,16 @@ def api_upload_answer_image(submission_id):
     submission = cursor.fetchone()
     conn.close()
 
-    if not submission or submission["status"] != "in_progress":
-        return jsonify({"success": False, "error": "Exam session is not currently active."}), 400
+    if not submission:
+        return jsonify({"success": False, "error": "Submission not found."}), 404
 
-    # Student authorization: must own this exam session
-    if session.get("user_role") == "student" and submission["user_id"] != session.get("user_id"):
+    # Authorization check before revealing submission status
+    if not user_can_access_submission(submission):
+        _record_unauthorized_submission_access(submission_id, "Unauthorized answer image upload attempt")
         return jsonify({"success": False, "error": "Access denied."}), 403
+
+    if submission["status"] != "in_progress":
+        return jsonify({"success": False, "error": "Exam session is not currently active."}), 400
 
     uploaded_file = request.files.get("answer_image") or request.files.get("file")
     if not uploaded_file or not uploaded_file.filename:
@@ -2024,7 +2412,7 @@ def api_verify_face_ai(submission_id):
     cursor.execute("""
         SELECT s.*, u.profile_photo, u.full_name AS registered_full_name
         FROM submissions s
-        LEFT JOIN users u ON (s.user_id = u.id OR (s.roll_number IS NOT NULL AND LOWER(s.roll_number) = LOWER(u.roll_number)))
+        LEFT JOIN users u ON s.user_id = u.id
         WHERE s.id = ?
     """, (submission_id,))
     sub_row = cursor.fetchone()
@@ -2032,9 +2420,10 @@ def api_verify_face_ai(submission_id):
         conn.close()
         return jsonify({"success": False, "error": "Submission not found."}), 404
 
-    # Authorization Check: Student must own this submission
-    if session.get("user_role") == "student" and sub_row["user_id"] and sub_row["user_id"] != session.get("user_id"):
+    # Fail-closed authorization check for both modern (user_id) and legacy (roll_number) submissions
+    if not user_can_access_submission(sub_row):
         conn.close()
+        _record_unauthorized_submission_access(submission_id, "Unauthorized face verification attempt")
         return jsonify({"success": False, "error": "Access denied."}), 403
 
     # Extract webcam snapshot
@@ -2069,15 +2458,41 @@ def api_verify_face_ai(submission_id):
     if snap_bytes:
         save_persistent_asset(f"verified_faces/{snapshot_filename}", "image/jpeg", snap_bytes)
 
-    # Check for registered reference photo (by linked user, roll number, or session)
-    ref_photo_url = (sub_row["profile_photo"] or "").strip()
-    if not ref_photo_url and sub_row.get("roll_number"):
-        cursor.execute("SELECT profile_photo FROM users WHERE LOWER(roll_number) = LOWER(?) AND profile_photo != ''", (sub_row["roll_number"],))
-        u_p = cursor.fetchone()
-        if u_p and u_p["profile_photo"]:
-            ref_photo_url = u_p["profile_photo"].strip()
+    # Check for registered reference photo (strictly from the linked user, or unambiguous validated legacy owner)
+    ref_photo_url = (row_get(sub_row, "profile_photo") or "").strip()
+    sub_uid = row_get(sub_row, "user_id")
+    sub_roll = (row_get(sub_row, "roll_number") or "").strip()
+    is_legacy_sub = (sub_uid is None or str(sub_uid).strip() == "")
+    if is_legacy_sub:
+        if not sub_roll:
+            conn.close()
+            return jsonify({
+                "success": False,
+                "error": "Legacy submission cannot be verified without a valid roll number. Please contact an administrator."
+            }), 409
+        cursor.execute("SELECT id, profile_photo FROM users WHERE LOWER(roll_number) = LOWER(?) LIMIT 2", (sub_roll,))
+        roll_matches = cursor.fetchall()
+        if len(roll_matches) > 1:
+            conn.close()
+            return jsonify({
+                "success": False,
+                "error": "Ambiguous legacy submission: multiple accounts share this roll number. Please contact an administrator."
+            }), 409
+        if not ref_photo_url:
+            live_user = _get_live_user_account_state(session.get("user_id"))
+            live_role = (live_user.get("role") or "").strip().lower() if isinstance(live_user, dict) else ""
+            if live_role == "student":
+                cursor.execute("SELECT profile_photo FROM users WHERE id = ? AND profile_photo != ''", (session.get("user_id"),))
+                u_p = cursor.fetchone()
+                if u_p and row_get(u_p, "profile_photo"):
+                    ref_photo_url = row_get(u_p, "profile_photo").strip()
+            elif live_role == "admin" and len(roll_matches) == 1 and row_get(roll_matches[0], "profile_photo"):
+                ref_photo_url = row_get(roll_matches[0], "profile_photo").strip()
     if not ref_photo_url and session.get("profile_photo"):
-        ref_photo_url = session.get("profile_photo", "").strip()
+        live_user = _get_live_user_account_state(session.get("user_id"))
+        live_role = (live_user.get("role") or "").strip().lower() if isinstance(live_user, dict) else ""
+        if live_role == "student":
+            ref_photo_url = session.get("profile_photo", "").strip()
 
     # Zero-Trust Security: Candidates CANNOT upload or swap photos during exam verification.
     # An official reference photo must already be registered with their account.
@@ -2200,12 +2615,13 @@ def api_get_mobile_pair_token(submission_id):
     """
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT id, user_id, status FROM submissions WHERE id = ?", (submission_id,))
+    cursor.execute("SELECT id, user_id, roll_number, status FROM submissions WHERE id = ?", (submission_id,))
     sub = cursor.fetchone()
     conn.close()
     if not sub:
         return jsonify({"success": False, "error": "Submission not found"}), 404
-    if session.get("user_role") == "student" and sub["user_id"] != session.get("user_id"):
+    if not user_can_access_submission(sub):
+        _record_unauthorized_submission_access(submission_id, "Unauthorized mobile pairing token request")
         return jsonify({"success": False, "error": "Access denied"}), 403
 
     token = secrets.token_urlsafe(16)
@@ -2299,6 +2715,17 @@ def api_mobile_status(submission_id):
     """
     Polled by the desktop exam window to verify smartphone pairing and secondary camera feed health.
     """
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, user_id, roll_number FROM submissions WHERE id = ?", (submission_id,))
+    sub = cursor.fetchone()
+    conn.close()
+    if not sub:
+        return jsonify({"success": False, "error": "Submission not found."}), 404
+    if not user_can_access_submission(sub):
+        _record_unauthorized_submission_access(submission_id, "Unauthorized mobile camera status access")
+        return jsonify({"success": False, "error": "Access denied."}), 403
+
     now = time.time()
     with _mobile_cam_lock:
         sess = _mobile_camera_sessions.get(submission_id)
@@ -4741,10 +5168,35 @@ def student_join():
     return render_template("student_join.html", prefill_code=code, student=session)
 
 @app.route("/student/start", methods=["POST"])
+@login_required
 def student_start():
+    live_user = _get_live_user_account_state(session.get("user_id"))
+    if not isinstance(live_user, dict) or not _is_account_active(live_user):
+        session.clear()
+        flash("Your account is no longer active. Please sign in again.", "danger")
+        return redirect(url_for("login"))
+
+    live_role = (live_user.get("role") or "").strip().lower()
+    session_role = (session.get("user_role") or "").strip().lower()
+    if live_role == "admin":
+        if session_role != "admin":
+            session.clear()
+            flash("Your account role has changed. Please sign in again.", "warning")
+            return redirect(url_for("login", role="admin"))
+        return redirect(url_for("tutor_dashboard"))
+    if live_role != "student":
+        session.clear()
+        flash("Only student accounts can start an examination.", "danger")
+        return redirect(url_for("login"))
+    if session_role != "student":
+        session.clear()
+        flash("Your account role has changed. Please sign in again.", "warning")
+        return redirect(url_for("login"))
+
     exam_code = request.form.get("exam_code", "").strip().upper()
-    student_name = request.form.get("student_name", "").strip() or session.get("user_name", "")
-    roll_number = request.form.get("roll_number", "").strip() or session.get("roll_number", "")
+    student_name = (session.get("user_name") or "").strip() or request.form.get("student_name", "").strip()
+    session_roll = (session.get("roll_number") or "").strip()
+    roll_number = session_roll or request.form.get("roll_number", "").strip()
 
     if not exam_code or not student_name or not roll_number:
         flash("Please provide Exam Code, Full Name, and Roll Number.", "danger")
@@ -4812,13 +5264,22 @@ def student_start():
 
     # Check if student already has an in_progress submission for this exam
     # (e.g. they refreshed the page or came back after closing the tab)
-    # → redirect straight to it instead of creating a duplicate.
-    cursor.execute("""
-        SELECT id FROM submissions
-        WHERE exam_id = ? AND (user_id = ? OR (user_id IS NULL AND roll_number = ?))
-          AND status IN ('in_progress', 'pause_requested', 'paused')
-        ORDER BY started_at DESC LIMIT 1
-    """, (exam["id"], user_id, roll_number))
+    # -> redirect straight to it instead of creating a duplicate.
+    # Only match legacy (user_id IS NULL) submissions using the authenticated session roll_number.
+    if session_roll:
+        cursor.execute("""
+            SELECT id FROM submissions
+            WHERE exam_id = ? AND (user_id = ? OR (user_id IS NULL AND LOWER(roll_number) = LOWER(?)))
+              AND status IN ('in_progress', 'pause_requested', 'paused')
+            ORDER BY started_at DESC LIMIT 1
+        """, (exam["id"], user_id, session_roll))
+    else:
+        cursor.execute("""
+            SELECT id FROM submissions
+            WHERE exam_id = ? AND user_id = ?
+              AND status IN ('in_progress', 'pause_requested', 'paused')
+            ORDER BY started_at DESC LIMIT 1
+        """, (exam["id"], user_id))
     existing = cursor.fetchone()
     if existing:
         conn.close()
@@ -6649,6 +7110,35 @@ def api_admin_device_switch_history():
 @app.route("/api/student/request-device-switch", methods=["POST"])
 def api_student_request_device_switch():
     """Candidate creates a backend request to switch devices during an active exam attempt."""
+    # Trust Werkzeug ProxyFix (x_for=1) instead of raw client-controlled leftmost X-Forwarded-For
+    client_ip = (request.remote_addr or "127.0.0.1").strip()
+
+    # IP-based brute-force lockout (shared with /login)
+    locked, rem_secs = is_ip_locked_out(client_ip)
+    if locked:
+        record_security_event(
+            event_type="auth.repeated_failed_login",
+            severity="HIGH",
+            event_category="auth",
+            source_ip=client_ip,
+            user_agent=request.user_agent.string if request.user_agent else None,
+            endpoint="/api/student/request-device-switch",
+            details={"remaining_seconds": rem_secs, "reason": "Device-switch credential lockout active"}
+        )
+        return jsonify({
+            "success": False,
+            "error": f"Too many failed attempts. Please try again in {rem_secs // 60 + 1} minute(s)."
+        }), 429
+
+    # Lightweight burst throttle to prevent request flooding
+    rate_key = f"{client_ip}:device_switch_req"
+    now_ts = time.time()
+    with _rate_limit_lock:
+        last_req = _api_last_request.get(rate_key, 0)
+        if now_ts - last_req < 1.0:
+            return jsonify({"success": False, "error": "Please wait before submitting another device-switch request."}), 429
+        _api_last_request[rate_key] = now_ts
+
     data = request.get_json(silent=True) or request.form
     identifier = (data.get("identifier") or "").strip()
     password = (data.get("password") or "").strip()
@@ -6659,20 +7149,70 @@ def api_student_request_device_switch():
         return jsonify({"success": False, "error": "Missing required authentication and exam details."}), 400
 
     user = authenticate_user(identifier, password)
-    if not user or user.get("role") != "student":
+    if not user:
+        record_failed_login(client_ip)
+        record_security_event(
+            event_type="auth.failed_login",
+            severity="MEDIUM",
+            event_category="auth",
+            source_ip=client_ip,
+            user_agent=request.user_agent.string if request.user_agent else None,
+            endpoint="/api/student/request-device-switch",
+            details={"reason": "Invalid credentials on device-switch request"}
+        )
         return jsonify({"success": False, "error": "Invalid student credentials."}), 401
 
+    live_user = _get_live_user_account_state(user["id"])
+    if not isinstance(live_user, dict) or not _is_account_active(user) or not _is_account_active(live_user):
+        record_security_event(
+            event_type="session.revocation_violation",
+            severity="HIGH",
+            event_category="session",
+            actor_id=user["id"],
+            actor_role=(live_user.get("role") if isinstance(live_user, dict) else user.get("role")) or "unknown",
+            source_ip=client_ip,
+            user_agent=request.user_agent.string if request.user_agent else None,
+            endpoint="/api/student/request-device-switch",
+            details={"reason": "Disabled or deleted account attempted device-switch request"}
+        )
+        return jsonify({"success": False, "error": "Your account is no longer active. Please contact an administrator."}), 401
+
+    live_role = (live_user.get("role") or "").strip().lower()
+    if live_role != "student":
+        record_failed_login(client_ip)
+        record_security_event(
+            event_type="auth.failed_login",
+            severity="MEDIUM",
+            event_category="auth",
+            source_ip=client_ip,
+            user_agent=request.user_agent.string if request.user_agent else None,
+            endpoint="/api/student/request-device-switch",
+            details={"reason": "Invalid role on device-switch request"}
+        )
+        return jsonify({"success": False, "error": "Invalid student credentials."}), 401
+
+    reset_login_attempts(client_ip)
     conn = get_connection()
     cursor = conn.cursor()
 
-    # Verify submission belongs to this student and is active
-    cursor.execute("""
-        SELECT s.id, s.exam_id, s.user_id, s.status, s.student_name, e.title as exam_title
-        FROM submissions s
-        JOIN exams e ON s.exam_id = e.id
-        WHERE s.id = ? AND (s.user_id = ? OR (s.user_id IS NULL AND s.roll_number = ?))
-          AND s.status IN ('in_progress', 'paused', 'pause_requested')
-    """, (submission_id, user["id"], user.get("roll_number") or ""))
+    # Verify submission belongs to this student and is active (require non-empty roll number for legacy fallback)
+    user_roll = (user.get("roll_number") or "").strip()
+    if user_roll:
+        cursor.execute("""
+            SELECT s.id, s.exam_id, s.user_id, s.status, s.student_name, e.title as exam_title
+            FROM submissions s
+            JOIN exams e ON s.exam_id = e.id
+            WHERE s.id = ? AND (s.user_id = ? OR (s.user_id IS NULL AND s.roll_number != '' AND LOWER(s.roll_number) = LOWER(?)))
+              AND s.status IN ('in_progress', 'paused', 'pause_requested')
+        """, (submission_id, user["id"], user_roll))
+    else:
+        cursor.execute("""
+            SELECT s.id, s.exam_id, s.user_id, s.status, s.student_name, e.title as exam_title
+            FROM submissions s
+            JOIN exams e ON s.exam_id = e.id
+            WHERE s.id = ? AND s.user_id = ?
+              AND s.status IN ('in_progress', 'paused', 'pause_requested')
+        """, (submission_id, user["id"]))
     sub = cursor.fetchone()
 
     if not sub:
@@ -6691,13 +7231,13 @@ def api_student_request_device_switch():
         return jsonify({
             "success": True,
             "request_id": existing_req["id"],
+            "status_token": _make_device_switch_status_token(existing_req["id"], user["id"]),
             "status": "pending",
             "message": "A device switch request is already pending tutor review."
         })
 
-    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "127.0.0.1").split(",")[0].strip()
     user_agent = request.headers.get("User-Agent", "")[:250]
-    old_session_token = user.get("active_session_token") or ""
+    old_session_token = (live_user.get("active_session_token") or "")
 
     cursor.execute("""
         INSERT INTO device_switch_requests (student_id, exam_id, submission_id, request_type, reason, old_session_token, status, client_ip, user_agent)
@@ -6734,6 +7274,7 @@ def api_student_request_device_switch():
     return jsonify({
         "success": True,
         "request_id": req_id,
+        "status_token": _make_device_switch_status_token(req_id, user["id"]),
         "status": "pending",
         "message": "Device switch request submitted. Waiting for tutor approval."
     })
@@ -6741,11 +7282,18 @@ def api_student_request_device_switch():
 
 @app.route("/api/student/device-switch-status/<int:request_id>", methods=["GET"])
 def api_student_device_switch_status(request_id):
-    """Poll status of a pending device switch request."""
+    """Poll status of a pending device switch request (requires owner/admin session or signed status_token)."""
+    # Prefer X-Status-Token header; keep query parameter compatibility for existing clients
+    status_token = (request.headers.get("X-Status-Token") or "").strip() or (request.args.get("token") or "").strip()
+    auth_uid = session.get("user_id")
+
+    if not auth_uid and not status_token:
+        return jsonify({"success": False, "error": "Authentication or valid status token required."}), 401
+
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT r.id, r.status, r.rejection_reason, r.exam_id, r.submission_id, s.device_switch_approved
+        SELECT r.id, r.student_id, r.status, r.rejection_reason, r.exam_id, r.submission_id, s.device_switch_approved
         FROM device_switch_requests r
         JOIN submissions s ON r.submission_id = s.id
         WHERE r.id = ?
@@ -6755,6 +7303,44 @@ def api_student_device_switch_status(request_id):
 
     if not req:
         return jsonify({"success": False, "error": "Request not found."}), 404
+
+    req_student_id = row_get(req, "student_id")
+    authorized = False
+    if status_token and _verify_device_switch_status_token(status_token, request_id, req_student_id):
+        # Verify the associated student account still exists and is active
+        target_user = _get_live_user_account_state(req_student_id)
+        if _is_account_active(target_user) and (target_user.get("role") or "").strip().lower() == "student":
+            authorized = True
+    if not authorized and auth_uid:
+        live_user = _get_live_user_account_state(auth_uid)
+        if _is_account_active(live_user):
+            live_role = (live_user.get("role") or "").strip().lower()
+            if live_role == "admin":
+                session_role = (session.get("user_role") or "").strip().lower()
+                if session_role != "admin":
+                    session.clear()
+                    return jsonify({"success": False, "error": "Invalid administrator session. Please sign in again."}), 401
+                try:
+                    valid, timeout_msg = check_session_validity()
+                except (TypeError, ValueError):
+                    valid, timeout_msg = False, "Invalid session. Please sign in again."
+                if not valid:
+                    session.clear()
+                    return jsonify({"success": False, "error": timeout_msg or "Session expired. Please sign in again."}), 401
+                authorized = True
+            elif live_role == "student" and int(auth_uid) == int(req_student_id):
+                # Enforce single-device check for authenticated student polling
+                my_token = session.get("session_token")
+                active_token = (live_user.get("active_session_token") or "")
+                if not my_token or (active_token and active_token == my_token):
+                    authorized = True
+
+    if not authorized:
+        _record_unauthorized_submission_access(
+            row_get(req, "submission_id"),
+            "Unauthorized device-switch status access"
+        )
+        return jsonify({"success": False, "error": "Access denied."}), 403
 
     return jsonify({
         "success": True,
@@ -7318,6 +7904,16 @@ def api_get_student_proctor_messages(submission_id):
     """Student polling endpoint to retrieve unread proctor advisories, warnings, and live voice audio."""
     conn = get_connection()
     cursor = conn.cursor()
+    cursor.execute("SELECT id, user_id, roll_number FROM submissions WHERE id = ?", (submission_id,))
+    sub = cursor.fetchone()
+    if not sub:
+        conn.close()
+        return jsonify({"success": False, "error": "Submission not found."}), 404
+    if not user_can_access_submission(sub):
+        conn.close()
+        _record_unauthorized_submission_access(submission_id, "Unauthorized proctor messages access")
+        return jsonify({"success": False, "error": "Access denied."}), 403
+
     try:
         cursor.execute("""
             SELECT id, message_text, severity, audio_payload, created_at
@@ -7326,11 +7922,11 @@ def api_get_student_proctor_messages(submission_id):
             ORDER BY created_at ASC
         """, (submission_id,))
         unread = cursor.fetchall()
-    except Exception as e:
-        # If live database hasn't applied the column yet, fallback and auto-apply migration on the fly
+    except Exception:
+        # Roll back failed statement so PostgreSQL exits aborted-transaction state before fallback query.
+        # Do not run DDL migrations from a GET request handler.
         try:
-            cursor.execute("ALTER TABLE proctor_messages ADD COLUMN IF NOT EXISTS audio_payload TEXT DEFAULT ''")
-            conn.commit()
+            conn.rollback()
         except Exception:
             pass
         cursor.execute("""
@@ -7343,9 +7939,16 @@ def api_get_student_proctor_messages(submission_id):
 
     messages = [dict(m) for m in unread]
 
-    # Mark as read
-    if messages:
-        cursor.execute("UPDATE proctor_messages SET is_read = 1 WHERE submission_id = ?", (submission_id,))
+    # Only the owning student marks retrieved messages as read (active admin inspection leaves unread state intact)
+    live_user = _get_live_user_account_state(session.get("user_id"))
+    live_role = (live_user.get("role") or "").strip().lower() if isinstance(live_user, dict) else ""
+    if messages and live_role == "student":
+        msg_ids = [m["id"] for m in messages]
+        placeholders = ",".join(["?"] * len(msg_ids))
+        cursor.execute(
+            f"UPDATE proctor_messages SET is_read = 1 WHERE submission_id = ? AND id IN ({placeholders})",
+            (submission_id, *msg_ids)
+        )
         conn.commit()
 
     conn.close()

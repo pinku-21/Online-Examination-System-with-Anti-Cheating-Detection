@@ -79,9 +79,10 @@ def test_tutor_session_management_authorization_and_idor_defense(client):
     # 2. Student calls terminate-session (IDOR attempt)
     conn = get_connection()
     c = conn.cursor()
-    c.execute("DELETE FROM users WHERE id IN (88801, 88802)")
+    c.execute("DELETE FROM users WHERE id IN (88801, 88802, 99901)")
     c.execute("INSERT INTO users (id, username, password_hash, role, full_name) VALUES (88801, 'malicious_student', ?, 'student', 'Malicious Student')", (generate_password_hash("Pass123!"),))
     c.execute("INSERT INTO users (id, username, password_hash, role, full_name) VALUES (88802, 'victim_student', ?, 'student', 'Victim Student')", (generate_password_hash("Pass123!"),))
+    c.execute("INSERT INTO users (id, username, password_hash, role, full_name) VALUES (99901, 'admin_tutor', ?, 'admin', 'Admin Tutor')", (generate_password_hash("Pass123!"),))
     conn.commit()
     conn.close()
 
@@ -112,7 +113,7 @@ def test_tutor_session_management_authorization_and_idor_defense(client):
     # Cleanup
     conn = get_connection()
     c = conn.cursor()
-    c.execute("DELETE FROM users WHERE id IN (88801, 88802)")
+    c.execute("DELETE FROM users WHERE id IN (88801, 88802, 99901)")
     conn.commit()
     conn.close()
 

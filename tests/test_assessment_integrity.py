@@ -37,14 +37,15 @@ def _real_setup(
     c.execute("DELETE FROM submissions WHERE id IN (88881, 88882)")
     c.execute("DELETE FROM questions WHERE exam_id = 77771")
     c.execute("DELETE FROM exams WHERE id = 77771")
-    c.execute("DELETE FROM users WHERE id IN (66661, 66662)")
+    c.execute("DELETE FROM users WHERE id IN (66661, 66662, 66663)")
 
-    # Insert tutor & student
+    # Insert admin tutor & students
     c.execute("""
         INSERT INTO users (id, username, password_hash, full_name, role, roll_number, email)
         VALUES 
-            (66661, 'integrity_tutor', 'dummy', 'Integrity Tutor', 'tutor', 'TUT-INT', 'tutor_int@test.com'),
-            (66662, 'integrity_student', 'dummy', 'Integrity Student', 'student', 'STU-INT', 'student_int@test.com')
+            (66661, 'integrity_tutor', 'dummy', 'Integrity Tutor', 'admin', 'TUT-INT', 'tutor_int@test.com'),
+            (66662, 'integrity_student', 'dummy', 'Integrity Student', 'student', 'STU-INT', 'student_int@test.com'),
+            (66663, 'integrity_other_student', 'dummy', 'Other Student', 'student', 'STU-OTHER', 'other_int@test.com')
     """)
 
     # Insert exam with specific integrity settings
@@ -83,7 +84,7 @@ def teardown_test_exam():
     c.execute("DELETE FROM submissions WHERE id IN (88881, 88882)")
     c.execute("DELETE FROM questions WHERE exam_id = 77771")
     c.execute("DELETE FROM exams WHERE id = 77771")
-    c.execute("DELETE FROM users WHERE id IN (66661, 66662)")
+    c.execute("DELETE FROM users WHERE id IN (66661, 66662, 66663)")
     conn.commit()
     conn.close()
 
@@ -124,7 +125,7 @@ def test_submission_ownership_enforcement(client):
     setup_test_exam()
     try:
         with client.session_transaction() as sess:
-            sess["user_id"] = 99999  # Different student
+            sess["user_id"] = 66663  # Different student
             sess["user_role"] = "student"
             sess["role"] = "student"
             sess["csrf_token"] = TEST_CSRF
